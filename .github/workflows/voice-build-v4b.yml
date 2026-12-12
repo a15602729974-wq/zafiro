@@ -167,18 +167,44 @@ jobs:
               return sb.toString().replace(" ", "")
           }
 
-          /** 返回 true = 听到唤醒词；false = 被外部停止 */
+          /**
+           * 返回 true = 听到唤醒词；false = 被外部停止。
+           *
+           * 不要用 Recognizer(model, rate, grammar) 这种 grammar 模式做唤醒词：
+           * Vosk 的 OnlineSilenceWeighting 在 grammar 图上会触发 kaldi 断言
+           * 「TraceBackBestPath():lattice-incremental-online-decoder.cc:110 Assertion failed」
+           * 直接 SIGABRT 把整个进程带走（现象：唤醒时好时坏、突然就没反应）。
+           * 这里改成：完整模型 + partialResult 正则匹配（模糊匹配「大肥鱼」的各种误识别），
+           * 并且每 12 秒重建一次 recognizer，避免内部 lattice 无限增长再触发同一个断言。
+           */
+          private val WAKE_REGEX =
+              Regex("(?:大|打|但|氮|达|哒)?肥[鱼腴于愉余与愚瑜渝猫]|大肥|氮肥")
+
           private fun waitForWake(model: Model, shouldStop: () -> Boolean): Boolean {
-              val grammar = "[\"" + WAKE_WORD + "\", \"[unk]\"]"
-              val recognizer = Recognizer(model, 16000f, grammar)
+              var rec = runCatching { Recognizer(model, 16000f) }.getOrNull() ?: return false
               var hit = false
+              var segStart = System.currentTimeMillis()
               pump(openMic(), 3200) { b, n ->
-                  val got = runCatching {
-                      recognizer.acceptWaveForm(b, n) && JSONObject(recognizer.result).optString("text", "").contains(WAKE_WORD)
-                  }.getOrDefault(false)
-                  if (got) { hit = true; true } else shouldStop()
+                  val partial = runCatching {
+                      if (rec.acceptWaveForm(b, n)) {
+                          JSONObject(rec.result).optString("text", "")
+                      } else {
+                          JSONObject(rec.partialResult).optString("partial", "")
+                      }
+                  }.getOrDefault("").replace(" ", "")
+                  if (WAKE_REGEX.containsMatchIn(partial)) {
+                      hit = true
+                      true
+                  } else {
+                      if (System.currentTimeMillis() - segStart > 12000L) {
+                          runCatching { rec.close() }
+                          runCatching { Recognizer(model, 16000f) }.getOrNull()?.let { rec = it }
+                          segStart = System.currentTimeMillis()
+                      }
+                      shouldStop()
+                  }
               }
-              runCatching { recognizer.close() }
+              runCatching { rec.close() }
               return hit
           }
 
@@ -314,8 +340,8 @@ jobs:
               gs = gs.replace('implementation("com.squareup.okhttp3:okhttp:4.12.0")',
                               'implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
                               '    implementation("com.alphacephei:vosk-android:0.3.75")', 1)
-          gs = gs.replace("versionCode = 21", "versionCode = 24", 1)
-          gs = gs.replace('versionName = "2.1.0"', 'versionName = "2.1.0-voice4b"', 1)
+          gs = gs.replace("versionCode = 21", "versionCode = 25", 1)
+          gs = gs.replace('versionName = "2.1.0"', 'versionName = "2.1.0-voice4c"', 1)
           g.write_text(gs, encoding="utf-8")
           print("gradle patched: vosk + version bump")
           PY
@@ -410,13 +436,23 @@ jobs:
           print("ALL PATCHES OK")
           PY
 
+      - name: Cache signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android_packing
+          key: zafiro-voice-keystore-v1
+
       - name: Generate signing key
         run: |
           mkdir -p ~/.android_packing
-          keytool -genkeypair -v -keystore ~/.android_packing/zafiro.jks -alias zafiro \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass zafiro123 -keypass zafiro123 \
-            -dname "CN=zafiro-voice, O=Zafiro, C=CN"
+          if [ ! -f ~/.android_packing/zafiro.jks ]; then
+            keytool -genkeypair -v -keystore ~/.android_packing/zafiro.jks -alias zafiro \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass zafiro123 -keypass zafiro123 \
+              -dname "CN=zafiro-voice, O=Zafiro, C=CN"
+          else
+            echo "reusing cached keystore"
+          fi
           printf 'RELEASE_STORE_PASSWORD=zafiro123\nRELEASE_KEY_ALIAS=zafiro\nRELEASE_KEY_PASSWORD=zafiro123\n' > ~/.android_packing/signing.properties
 
       - name: Build signed release APK
