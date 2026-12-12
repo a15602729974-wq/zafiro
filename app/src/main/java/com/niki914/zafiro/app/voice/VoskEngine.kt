@@ -18,6 +18,9 @@ import java.util.zip.ZipInputStream
 internal object VoskEngine {
     const val SAMPLE_RATE = 16000
     private const val COMMAND_TIMEOUT_MS = 10000L
+    // 单个 recognizer 最长存活时间，防止 Vosk 内部 lattice 无限增长触发 kaldi 断言崩溃
+    private const val SEGMENT_MS = 12000L
+    private const val MAX_PARTIAL_CHARS = 48
     // 小模型对「大肥鱼」常识别成：但肥腴 / 大肥猫 / 氮肥 … 所以不按精确词匹配。
     private val WAKE_REGEX =
         Regex("(?:\u5927|\u6253|\u4f46|\u6c2e|\u8fbe|\u54d2)?\u80a5[\u9c7c\u8174\u4e8e\u6109\u4f59\u4e0e\u611a\u745c\u6e1d\u732b]|\u5927\u80a5|\u6c2e\u80a5")
@@ -101,6 +104,18 @@ internal object VoskEngine {
         var recognizer = Recognizer(m, SAMPLE_RATE.toFloat())
         var awake = false
         var deadline = 0L
+        // Vosk 小模型长时间连续解码时，内部 lattice 会一直增长，
+        // 最终在 OnlineSilenceWeighting::ComputeCurrentTraceback 里触发 kaldi 断言
+        // TraceBackBestPath():lattice-incremental-online-decoder.cc:110 Assertion failed (!iter.Done() && oarc != NULL)
+        // 进而 SIGABRT 直接杀掉整个进程（表现为「时好时坏、突然就听不见了」）。
+        // 对策：把每个 recognizer 的寿命限制在 SEGMENT_MS 内，到点先 finalResult 收尾再重建，
+        // 让 lattice 永远长不大。
+        var segmentStart = System.currentTimeMillis()
+        fun resetRecognizer() {
+            runCatching { recognizer.close() }
+            recognizer = Recognizer(m, SAMPLE_RATE.toFloat())
+            segmentStart = System.currentTimeMillis()
+        }
         try {
             record.startRecording()
             while (!shouldStop()) {
@@ -112,11 +127,16 @@ internal object VoskEngine {
                         JSONObject(recognizer.partialResult).optString("partial")
                     }.getOrDefault("")
                     if (hasWake(partial)) {
-                        runCatching { recognizer.close() }
-                        recognizer = Recognizer(m, SAMPLE_RATE.toFloat())
+                        resetRecognizer()
                         awake = true
                         deadline = System.currentTimeMillis() + COMMAND_TIMEOUT_MS
                         onWake()
+                    } else {
+                        val age = System.currentTimeMillis() - segmentStart
+                        // 到点重建；另外 partial 已经堆了一长串还没唤醒说明解码跑飞了，也重建。
+                        if (age > SEGMENT_MS || partial.length > MAX_PARTIAL_CHARS) {
+                            resetRecognizer()
+                        }
                     }
                 } else {
                     val done = runCatching { recognizer.acceptWaveForm(buffer, read) }.getOrDefault(false)
