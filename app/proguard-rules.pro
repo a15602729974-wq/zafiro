@@ -116,3 +116,12 @@
     java.lang.Object writeReplace();
     java.lang.Object readResolve();
 }
+
+
+# ---- JNA / Vosk 离线语音：JNA 通过反射读 Pointer.peer，被 R8 裁掉就会
+# UnsatisfiedLinkError: Can't obtain peer field ID for class com.sun.jna.Pointer
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class org.vosk.** { *; }
+-dontwarn java.awt.**
