@@ -18,7 +18,9 @@ import java.util.zip.ZipInputStream
 internal object VoskEngine {
     const val SAMPLE_RATE = 16000
     private const val COMMAND_TIMEOUT_MS = 10000L
-    private val WAKE_VARIANTS = listOf("大肥鱼", "大飞鱼", "大非鱼", "大肥于", "打肥鱼", "大肥与")
+    // 小模型对「大肥鱼」常识别成：但肥腴 / 大肥猫 / 氮肥 … 所以不按精确词匹配。
+    private val WAKE_REGEX =
+        Regex("(?:\u5927|\u6253|\u4f46|\u6c2e|\u8fbe|\u54d2)?\u80a5[\u9c7c\u8174\u4e8e\u6109\u4f59\u4e0e\u611a\u745c\u6e1d\u732b]|\u5927\u80a5|\u6c2e\u80a5")
 
     @Volatile
     private var model: Model? = null
@@ -75,16 +77,9 @@ internal object VoskEngine {
 
     private fun normalize(raw: String): String = raw.replace(" ", "").replace("\u3000", "")
 
-    fun hasWake(text: String): Boolean {
-        val t = normalize(text)
-        return WAKE_VARIANTS.any { t.contains(it) }
-    }
+    fun hasWake(text: String): Boolean = WAKE_REGEX.containsMatchIn(normalize(text))
 
-    private fun stripWake(text: String): String {
-        var t = normalize(text)
-        for (w in WAKE_VARIANTS) t = t.replace(w, "")
-        return t.trim()
-    }
+    private fun stripWake(text: String): String = normalize(text).replace(WAKE_REGEX, "").trim()
 
     /**
      * 阻塞循环：一直听，听到唤醒词回调 [onWake]；随后把下一句话当指令回调 [onCommand]。
