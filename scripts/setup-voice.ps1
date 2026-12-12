@@ -13,18 +13,38 @@ New-Item -ItemType Directory -Force -Path $root | Out-Null
 Set-Location $root
 
 Write-Host "`n== [1/4] 开启 OpenSSH Server ==" -ForegroundColor Cyan
-$cap = Get-WindowsCapability -Online -Name "OpenSSH.Server*"
-if ($cap.State -ne "Installed") {
-    Write-Host "正在安装 OpenSSH Server ..."
-    Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" | Out-Null
+if (Get-Service sshd -ErrorAction SilentlyContinue) {
+    Write-Host "sshd 已存在，跳过安装" -ForegroundColor Green
+} else {
+    # 优先用 GitHub 官方离线 MSI（6.6MB，不走 Windows Update）
+    # 因为 Add-WindowsCapability 在国内经常卡在 WU 下载 [0/100] 不动
+    $msi = Join-Path $root "OpenSSH-Win64.msi"
+    $url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi"
+    Write-Host "下载 OpenSSH 离线安装包 ..."
+    curl.exe -L --retry 3 --retry-delay 2 -o "$msi" "$url"
+    if ((Test-Path $msi) -and ((Get-Item $msi).Length -gt 3MB)) {
+        Write-Host "静默安装 OpenSSH Server ..."
+        Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+    } else {
+        Write-Host "离线包下载失败，回退到 Windows 功能（可能很慢）..." -ForegroundColor Yellow
+        Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" | Out-Null
+    }
 }
-Start-Service sshd
-Set-Service -Name sshd -StartupType Automatic
+if (Get-Service sshd -ErrorAction SilentlyContinue) {
+    Set-Service -Name sshd -StartupType Automatic
+    Start-Service sshd
+    Write-Host "sshd 状态: $((Get-Service sshd).Status)" -ForegroundColor Green
+} else {
+    Write-Host "!! sshd 仍未安装成功，继续后续步骤，手工再处理" -ForegroundColor Red
+}
 if (-not (Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue)) {
     New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" `
         -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
 }
-Write-Host "sshd 状态: $((Get-Service sshd).Status)" -ForegroundColor Green
+Write-Host "22 端口监听: " -NoNewline
+$listen = Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue
+if ($listen) { Write-Host "已监听 $($listen.LocalAddress -join ',')" -ForegroundColor Green } else { Write-Host "无（可能还没起来）" -ForegroundColor Yellow }
+Write-Host "当前用户: $(whoami)"
 
 Write-Host "`n== [2/4] 下载模型与工作台（约 4.1 GB，走 ModelScope）==" -ForegroundColor Cyan
 $base = "https://www.modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/master"
