@@ -87,7 +87,8 @@ class PromptComposer {
             appendLine("## CodeMode")
             appendLine()
             appendLine(
-                "Additional tools are collapsed inside `codemode` to keep the tool schema compact. " +
+                "Additional tools are collapsed inside `codemode` only to keep the tool schema compact — this is not an access restriction. " +
+                    "Knowing a tool's exact name and schema, from the native list or from `api(...)` discovery, is enough to call it either natively or inside codemode as `tools.<name>(args)`. " +
                     "Use `await api(...)` inside `codemode` to discover signatures before calling:"
             )
             if (collapsedBuiltins.isNotEmpty()) {
@@ -225,7 +226,8 @@ class PromptComposer {
                     "Skills come first: when you learn something while doing a task — a " +
                     "procedure, a pitfall, or the user's preferences and corrections " +
                     "for that kind of work — save it in a SKILL.md under the skills " +
-                    "directory using execute_python or shell (see the skill-creator skill), " +
+                    "directory using the write/edit/execute_python/shell " +
+                    "(see the skill-creator skill), " +
                     "where it loads only when relevant. " +
                     "Memory is the narrow exception for durable facts that apply to EVERY " +
                     "session regardless of task: who the user is, language preferences, environment details, " +
