@@ -36,6 +36,37 @@ jobs:
             https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip
           ls -lh app/src/main/assets/model-cn.zip
 
+      - name: Download sherpa-onnx runtime and Kotlin API
+        run: |
+          set -e
+          curl -L --retry 3 -o /tmp/sherpa-android.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-android.tar.bz2
+          mkdir -p /tmp/sherpa-android
+          tar xjf /tmp/sherpa-android.tar.bz2 -C /tmp/sherpa-android
+          find /tmp/sherpa-android -maxdepth 3 -type d | head -20
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          find /tmp/sherpa-android -path '*arm64-v8a*' -name '*.so' -exec cp -v {} app/src/main/jniLibs/arm64-v8a/ \;
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+          mkdir -p app/src/main/java/com/k2fsa/sherpa/onnx
+          curl -fsSL --retry 3 -o app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt \
+            https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.4/sherpa-onnx/kotlin-api/Tts.kt
+          wc -c app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt
+
+      - name: Download offline Chinese TTS model
+        run: |
+          set -e
+          curl -L --retry 3 -o /tmp/fanchen.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-zh-hf-fanchen-C.tar.bz2
+          mkdir -p /tmp/fanchen
+          tar xjf /tmp/fanchen.tar.bz2 -C /tmp/fanchen
+          ls -lh /tmp/fanchen/vits-zh-hf-fanchen-C/
+          mkdir -p app/src/main/assets/tts/fanchen
+          for f in vits-zh-hf-fanchen-C.onnx tokens.txt lexicon.txt phone.fst number.fst; do
+            cp -v /tmp/fanchen/vits-zh-hf-fanchen-C/$f app/src/main/assets/tts/fanchen/
+          done
+          ls -lh app/src/main/assets/tts/fanchen/
+          test -f app/src/main/assets/tts/fanchen/vits-zh-hf-fanchen-C.onnx
+
       - name: Write voice button source
         run: |
           mkdir -p app/src/main/java/com/niki914/zafiro/app/ui/home/composer/voice
@@ -629,150 +660,185 @@ jobs:
           print("MainActivity patched (scheduled wake)")
           PY
 
-      - name: Write voice out source
+      - name: Write offline TTS engine source
         run: |
-          cat > app/src/main/java/com/niki914/zafiro/app/voice/VoiceOut.kt <<'KOTLIN'
-          package com.niki914.zafiro.app.voice
+          mkdir -p app/src/main/java/com/niki914/zafiro/app/tts
+          cat > app/src/main/java/com/niki914/zafiro/app/tts/ZafiroTts.kt <<'KOTLIN'
+          package com.niki914.zafiro.app.tts
 
           import android.content.Context
-          import android.media.MediaPlayer
-          import android.os.Handler
-          import android.os.Looper
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.AudioTrack
+          import com.k2fsa.sherpa.onnx.OfflineTts
+          import com.k2fsa.sherpa.onnx.getOfflineTtsConfig
           import org.json.JSONObject
           import java.io.File
-          import java.net.HttpURLConnection
-          import java.net.URL
-          import java.net.URLEncoder
+          import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicLong
 
-          /** voice7: 回复自动朗读（百度在线 TTS）；配置 files/settings/tts.json {enabled, engine, voice, speed, max_chars} */
-          object VoiceOut {
-              private val main = Handler(Looper.getMainLooper())
-              @Volatile private var player: MediaPlayer? = null
-              @Volatile private var gen = 0
+          /**
+           * voice7 离线神经朗读：sherpa-onnx VITS (vits-zh-hf-fanchen-C, 187 speakers)
+           * assets/tts/fanchen; config files/settings/tts.json:
+           *   {"enabled": true, "voice": 0, "speed": 1.0, "maxChars": 300}
+           */
+          object ZafiroTts {
+              private val exec = Executors.newSingleThreadExecutor()
+              private val order = AtomicLong(0)
+              @Volatile private var tts: OfflineTts? = null
+              @Volatile private var lastKey: String = ""
 
-              private data class Cfg(val enabled: Boolean, val engine: String, val voice: String, val speed: Float, val maxChars: Int)
-
-              private fun loadCfg(ctx: Context): Cfg = try {
-                  val f = File(File(ctx.filesDir, "settings"), "tts.json")
-                  if (!f.exists()) Cfg(false, "baidu", "b", 1.0f, 280)
-                  else {
-                      val o = JSONObject(f.readText(Charsets.UTF_8))
-                      Cfg(o.optBoolean("enabled", false), o.optString("engine", "baidu"), o.optString("voice", "b"),
-                          o.optDouble("speed", 1.0).toFloat(), o.optInt("max_chars", 280))
+              private fun cfgOf(ctx: Context): JSONObject {
+                  return try {
+                      val f = File(File(ctx.filesDir, "settings"), "tts.json")
+                      if (f.exists()) JSONObject(f.readText(Charsets.UTF_8)) else JSONObject()
+                  } catch (t: Throwable) {
+                      JSONObject()
                   }
-              } catch (t: Throwable) { Cfg(false, "baidu", "b", 1.0f, 280) }
-
-              fun speakIfEnabled(ctx: Context, text: String) {
-                  try {
-                      val cfg = loadCfg(ctx)
-                      if (!cfg.enabled || cfg.engine != "baidu") return
-                      val clean = clean(text)
-                      if (clean.isBlank()) return
-                      speak(ctx.applicationContext, clean.take(cfg.maxChars), cfg)
-                  } catch (t: Throwable) {}
               }
 
-              fun stop() {
-                  gen++
-                  try { player?.stop() } catch (_: Throwable) {}
-                  try { player?.release() } catch (_: Throwable) {}
-                  player = null
-              }
-
-              private fun clean(t: String): String {
-                  var s = t
-                  s = Regex("```[\\s\\S]*?```").replace(s, " ")
-                  s = Regex("`[^`]*`").replace(s, " ")
-                  s = Regex("https?://\\S+").replace(s, " ")
-                  s = Regex("[*#_>|~]").replace(s, " ")
-                  return s.replace(Regex("\\s+"), " ").trim()
-              }
-
-              private fun chunks(t: String, n: Int): List<String> {
-                  val out = ArrayList<String>()
-                  var cur = StringBuilder()
-                  for (p in t.split(Regex("(?<=[。！？!?；;\\n])"))) {
-                      if (p.isBlank()) continue
-                      if (cur.length + p.length > n && cur.isNotEmpty()) { out.add(cur.toString()); cur = StringBuilder() }
-                      cur.append(p)
+              @Synchronized
+              private fun ensure(ctx: Context): OfflineTts? {
+                  tts?.let { return it }
+                  return try {
+                      val config = getOfflineTtsConfig(
+                          modelDir = "tts/fanchen",
+                          modelName = "vits-zh-hf-fanchen-C.onnx",
+                          lexicon = "lexicon.txt",
+                          ruleFsts = "tts/fanchen/phone.fst,tts/fanchen/number.fst",
+                          numThreads = 4,
+                      )
+                      val t = OfflineTts(assetManager = ctx.assets, config = config)
+                      tts = t
+                      t
+                  } catch (t: Throwable) {
+                      null
                   }
-                  if (cur.isNotEmpty()) out.add(cur.toString())
-                  return if (out.isEmpty()) listOf(t) else out
               }
 
-              private fun speak(ctx: Context, text: String, cfg: Cfg) {
-                  val myGen = ++gen
-                  Thread {
-                      try {
-                          val dir = File(ctx.cacheDir, "tts"); dir.mkdirs()
-                          val files = ArrayList<String>()
-                          val per = if (cfg.voice == "a") 0 else 4
-                          val spd = Math.max(1, Math.min(9, Math.round(5f * cfg.speed)))
-                          for ((i, seg) in chunks(text, 130).withIndex()) {
-                              if (myGen != gen) return@Thread
-                              val u = "https://fanyi.baidu.com/gettts?lan=zh&text=" + URLEncoder.encode(seg, "UTF-8") + "&spd=" + spd + "&source=web&per=" + per
-                              val conn = URL(u).openConnection() as HttpURLConnection
-                              conn.connectTimeout = 15000
-                              conn.readTimeout = 20000
-                              val bytes = conn.inputStream.use { it.readBytes() }
-                              conn.disconnect()
-                              if (bytes.isEmpty()) continue
-                              val f = File(dir, "seg_" + i + ".mp3")
-                              f.writeBytes(bytes)
-                              files.add(f.absolutePath)
-                          }
-                          main.post { playNext(files, 0, myGen) }
-                      } catch (t: Throwable) {}
-                  }.start()
+              private fun clean(input: String, maxChars: Int): String {
+                  var s = input
+                  s = s.replace(Regex("```[\\s\\S]*?```"), " ")
+                  s = s.replace(Regex("`[^`]*`"), " ")
+                  s = s.replace(Regex("https?://\\S+"), " ")
+                  s = s.replace(Regex("[*#_>|~\\[\\]()<>{}]"), " ")
+                  s = s.replace(Regex("\\s+"), " ").trim()
+                  if (s.length > maxChars) s = s.substring(0, maxChars)
+                  return s
               }
 
-              private fun playNext(files: List<String>, idx: Int, myGen: Int) {
-                  if (idx >= files.size || myGen != gen) return
-                  try { player?.release() } catch (_: Throwable) {}
+              fun onReplyFinished(ctx: Context, convId: String, turnId: Long, text: String) {
                   try {
-                      val mp = MediaPlayer()
-                      player = mp
-                      mp.setDataSource(files[idx])
-                      mp.setOnCompletionListener {
-                          try { mp.release() } catch (_: Throwable) {}
-                          playNext(files, idx + 1, myGen)
+                      val cfg = cfgOf(ctx)
+                      if (!cfg.optBoolean("enabled", true)) return
+                      val key = convId + ":" + turnId + ":" + text.hashCode()
+                      synchronized(this) {
+                          if (key == lastKey) return
+                          lastKey = key
                       }
-                      mp.prepare()
-                      mp.start()
-                  } catch (t: Throwable) {}
+                      val sid = cfg.optInt("voice", 0)
+                      val speed = cfg.optDouble("speed", 1.0).toFloat().let { if (it <= 0.1f) 1f else it }
+                      val maxChars = cfg.optInt("maxChars", 300)
+                      val clean = clean(text, maxChars)
+                      if (clean.isBlank()) return
+                      val seq = order.incrementAndGet()
+                      exec.execute {
+                          try {
+                              val engine = ensure(ctx) ?: return@execute
+                              val audio = engine.generate(clean, sid, speed)
+                              if (seq == order.get()) play(audio.samples, audio.sampleRate, seq)
+                          } catch (t: Throwable) {
+                          }
+                      }
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              private fun play(samples: FloatArray, sampleRate: Int, seq: Long) {
+                  val minBuf = AudioTrack.getMinBufferSize(
+                      sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT
+                  )
+                  val bufSize = if (minBuf > 0) minBuf * 2 else 8192
+                  val attr = AudioAttributes.Builder()
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                      .setUsage(AudioAttributes.USAGE_MEDIA)
+                      .build()
+                  val fmt = AudioFormat.Builder()
+                      .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                      .setSampleRate(sampleRate)
+                      .build()
+                  val track = AudioTrack(attr, fmt, bufSize, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE)
+                  try {
+                      track.play()
+                      var i = 0
+                      while (i < samples.size && seq == order.get()) {
+                          val n = minOf(4096, samples.size - i)
+                          track.write(samples, i, n, AudioTrack.WRITE_BLOCKING)
+                          i += n
+                      }
+                      track.stop()
+                  } catch (t: Throwable) {
+                  } finally {
+                      try { track.release() } catch (t: Throwable) {}
+                  }
               }
           }
           KOTLIN
-      - name: Patch voice out (HomePageContent)
+
+      - name: Patch TTS hooks (HomePageContent + proguard)
         run: |
           python3 - <<'PY'
           import pathlib, sys
+
+          def die(msg):
+              print("PATCH-FAIL >>>", msg)
+              sys.exit(1)
+
           hp = pathlib.Path("app/src/main/java/com/niki914/zafiro/app/ui/home/HomePageContent.kt")
           h = hp.read_text(encoding="utf-8")
-          if "VoiceOut" not in h:
-              anchor = "    val uiState by viewModel.uiStateFlow.collectAsState()\n"
+          if "ZafiroTts" not in h:
+              anchor = "    val latestUiState by rememberUpdatedState(uiState)\n"
               if anchor not in h:
-                  sys.exit("voiceout anchor missing")
-              inject = anchor + (
-                  "\n    val voiceOutCtx = androidx.compose.ui.platform.LocalContext.current\n"
-                  "    var voiceOutWasGenerating by remember { mutableStateOf(false) }\n"
-                  "    var voiceOutSpoken by remember { mutableStateOf(\"\") }\n"
-                  "    LaunchedEffect(uiState.isGenerating) {\n"
-                  "        if (voiceOutWasGenerating && !uiState.isGenerating) {\n"
-                  "            val voiceOutText = uiState.turns.lastOrNull()?.blocks?.filterIsInstance<com.niki914.zafiro.app.ui.model.home.HomeChatBlock.Text>()?.joinToString(\"\") { it.text }.orEmpty()\n"
-                  "            if (voiceOutText.isNotBlank() && voiceOutText != voiceOutSpoken) {\n"
-                  "                voiceOutSpoken = voiceOutText\n"
-                  "                com.niki914.zafiro.app.voice.VoiceOut.speakIfEnabled(voiceOutCtx, voiceOutText)\n"
-                  "            }\n"
-                  "        }\n"
-                  "        voiceOutWasGenerating = uiState.isGenerating\n"
-                  "    }\n"
-              )
+                  die("HomePageContent anchor")
+              inject = anchor + """
+              val ttsContext = androidx.compose.ui.platform.LocalContext.current
+              var ttsWasGenerating by remember { mutableStateOf(false) }
+              LaunchedEffect(uiState.isGenerating) {
+                  if (uiState.isGenerating) {
+                      ttsWasGenerating = true
+                  } else if (ttsWasGenerating) {
+                      ttsWasGenerating = false
+                      val turn = uiState.turns.lastOrNull()
+                      if (turn != null) {
+                          val ttsText = turn.blocks
+                              .filterIsInstance<com.niki914.zafiro.app.ui.model.home.HomeChatBlock.Text>()
+                              .joinToString("\\n") { it.text }.trim()
+                          if (ttsText.isNotEmpty()) {
+                              com.niki914.zafiro.app.tts.ZafiroTts.onReplyFinished(
+                                  ttsContext,
+                                  uiState.currentConversationId ?: "",
+                                  turn.id,
+                                  ttsText,
+                              )
+                          }
+                      }
+                  }
+              }
+          """
               h = h.replace(anchor, inject, 1)
               hp.write_text(h, encoding="utf-8")
-          if "VoiceOut" not in h:
-              sys.exit("voiceout patch verify failed")
-          print("HomePageContent patched (voice out)")
+          if "ZafiroTts" not in h:
+              die("HomePageContent verify")
+          print("HomePageContent patched (tts auto speak)")
+
+          pp = pathlib.Path("app/proguard-rules.pro")
+          p = pp.read_text(encoding="utf-8")
+          if "com.k2fsa.sherpa.onnx" not in p:
+              p = p + "\n-keep class com.k2fsa.sherpa.onnx.** { *; }\n-keep class com.niki914.zafiro.app.tts.** { *; }\n"
+              pp.write_text(p, encoding="utf-8")
+          print("proguard patched (sherpa keep)")
           PY
 
       - name: Cache signing key
