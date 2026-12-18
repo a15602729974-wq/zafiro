@@ -1,0 +1,676 @@
+name: Voice Build v6
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Download offline Chinese ASR model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L --retry 3 -o app/src/main/assets/model-cn.zip \
+            https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip
+          ls -lh app/src/main/assets/model-cn.zip
+
+      - name: Write voice button source
+        run: |
+          mkdir -p app/src/main/java/com/niki914/zafiro/app/ui/home/composer/voice
+          cat > app/src/main/java/com/niki914/zafiro/app/ui/home/composer/voice/ComposerVoiceButton.kt <<'KOTLIN'
+          package com.niki914.zafiro.app.ui.home.composer.voice
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.Toast
+          import androidx.compose.foundation.ExperimentalFoundationApi
+          import androidx.compose.foundation.combinedClickable
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Mic
+          import androidx.compose.material.icons.filled.Stop
+          import androidx.compose.material3.Icon
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.DisposableEffect
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.util.zip.ZipInputStream
+          import kotlin.concurrent.thread
+
+          private const val WAKE_WORD = "大肥鱼"
+
+          internal object VoskHolder {
+              @Volatile private var model: Model? = null
+              @Volatile private var loading = false
+
+              fun modelOrNull(): Model? = model
+
+              fun ensure(context: Context, onDone: (Boolean) -> Unit) {
+                  model?.let { onDone(true); return }
+                  if (loading) { onDone(false); return }
+                  loading = true
+                  thread(name = "vosk-load") {
+                      var ok = false
+                      try {
+                          val target = File(context.filesDir, "model-cn")
+                          if (!File(target, "am/final.mdl").exists()) {
+                              target.deleteRecursively()
+                              target.mkdirs()
+                              context.assets.open("model-cn.zip").use { zin ->
+                                  ZipInputStream(zin.buffered()).use { zis ->
+                                      var e = zis.nextEntry
+                                      while (e != null) {
+                                          val name = e.name.substringAfter('/')
+                                          if (name.isNotEmpty()) {
+                                              val out = File(target, name)
+                                              if (e.isDirectory) out.mkdirs()
+                                              else {
+                                                  out.parentFile?.mkdirs()
+                                                  FileOutputStream(out).use { fos -> zis.copyTo(fos) }
+                                              }
+                                          }
+                                          zis.closeEntry()
+                                          e = zis.nextEntry
+                                      }
+                                  }
+                              }
+                          }
+                          model = Model(target.absolutePath)
+                          ok = true
+                      } catch (_: Throwable) {
+                          ok = false
+                      } finally {
+                          loading = false
+                      }
+                      Handler(Looper.getMainLooper()).post { onDone(ok) }
+                  }
+              }
+          }
+
+          private fun openMic(): AudioRecord {
+              val rate = 16000
+              val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+              val bufSize = if (minBuf > 0) minBuf * 2 else rate * 2
+              return AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize)
+          }
+
+          private fun pump(rec: AudioRecord, size: Int, onChunk: (ByteArray, Int) -> Boolean) {
+              val buf = ByteArray(size)
+              try {
+                  rec.startRecording()
+                  var guard = 0
+                  while (guard < 9000) {
+                      val n = rec.read(buf, 0, buf.size)
+                      if (n > 0 && onChunk(buf.copyOf(n), n)) break
+                      guard++
+                  }
+              } catch (_: Throwable) {
+              } finally {
+                  runCatching { rec.stop() }
+                  runCatching { rec.release() }
+              }
+          }
+
+          private fun transcribeOnce(model: Model, maxSeconds: Int): String {
+              val recognizer = Recognizer(model, 16000f)
+              val sb = StringBuilder()
+              val deadline = System.currentTimeMillis() + maxSeconds * 1000L
+              pump(openMic(), 3200) { b, n ->
+                  if (runCatching { recognizer.acceptWaveForm(b, n) }.getOrDefault(false)) {
+                      val t = runCatching { JSONObject(recognizer.result).optString("text", "") }.getOrDefault("")
+                      if (t.isNotBlank()) sb.append(t)
+                  }
+                  System.currentTimeMillis() > deadline
+              }
+              sb.append(runCatching { JSONObject(recognizer.finalResult).optString("text", "") }.getOrDefault(""))
+              runCatching { recognizer.close() }
+              return sb.toString().replace(" ", "")
+          }
+
+          /**
+           * 返回 true = 听到唤醒词；false = 被外部停止。
+           *
+           * 不要用 Recognizer(model, rate, grammar) 这种 grammar 模式做唤醒词：
+           * Vosk 的 OnlineSilenceWeighting 在 grammar 图上会触发 kaldi 断言
+           * 「TraceBackBestPath():lattice-incremental-online-decoder.cc:110 Assertion failed」
+           * 直接 SIGABRT 把整个进程带走（现象：唤醒时好时坏、突然就没反应）。
+           * 这里改成：完整模型 + partialResult 正则匹配（模糊匹配「大肥鱼」的各种误识别），
+           * 并且每 12 秒重建一次 recognizer，避免内部 lattice 无限增长再触发同一个断言。
+           */
+          private val WAKE_REGEX =
+              Regex("(?:大|打|但|氮|达|哒)?肥[鱼腴于愉余与愚瑜渝猫]|大肥|氮肥")
+
+          private fun waitForWake(model: Model, shouldStop: () -> Boolean): Boolean {
+              var rec = runCatching { Recognizer(model, 16000f) }.getOrNull() ?: return false
+              var hit = false
+              var segStart = System.currentTimeMillis()
+              pump(openMic(), 3200) { b, n ->
+                  val partial = runCatching {
+                      if (rec.acceptWaveForm(b, n)) {
+                          JSONObject(rec.result).optString("text", "")
+                      } else {
+                          JSONObject(rec.partialResult).optString("partial", "")
+                      }
+                  }.getOrDefault("").replace(" ", "")
+                  if (WAKE_REGEX.containsMatchIn(partial)) {
+                      hit = true
+                      true
+                  } else {
+                      if (System.currentTimeMillis() - segStart > 12000L) {
+                          runCatching { rec.close() }
+                          runCatching { Recognizer(model, 16000f) }.getOrNull()?.let { rec = it }
+                          segStart = System.currentTimeMillis()
+                      }
+                      shouldStop()
+                  }
+              }
+              runCatching { rec.close() }
+              return hit
+          }
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun ComposerVoiceButton(
+              modifier: Modifier = Modifier,
+              onResult: (String) -> Unit,
+          ) {
+              val context = LocalContext.current
+              var busy by remember { mutableStateOf(false) }
+              var waking by remember { mutableStateOf(false) }
+
+              fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+              fun hasPerm() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+              val main = remember { Handler(Looper.getMainLooper()) }
+
+              fun ensureModel(then: () -> Unit) {
+                  if (VoskHolder.modelOrNull() != null) { then(); return }
+                  toast("首次使用：加载离线语音模型…")
+                  VoskHolder.ensure(context) { ok -> if (ok) then() else toast("离线模型加载失败") }
+              }
+
+              fun once() {
+                  ensureModel {
+                      val model = VoskHolder.modelOrNull()
+                      if (model == null) { toast("模型未就绪"); return@ensureModel }
+                      busy = true
+                      thread(name = "vosk-once") {
+                          val text = transcribeOnce(model, 6)
+                          main.post {
+                              busy = false
+                              if (text.isBlank()) toast("没听清，再试一次") else onResult(text)
+                          }
+                      }
+                  }
+              }
+
+              fun wakeLoop() {
+                  ensureModel {
+                      val model = VoskHolder.modelOrNull()
+                      if (model == null) { toast("模型未就绪"); return@ensureModel }
+                      waking = true
+                      toast("常驻聆听中：喊「" + WAKE_WORD + "」")
+                      thread(name = "vosk-wake") {
+                          while (waking) {
+                              val heard = waitForWake(model) { !waking }
+                              if (!waking) break
+                              if (!heard) continue
+                              main.post { toast("在！我在听…") }
+                              val text = transcribeOnce(model, 8)
+                              if (text.isNotBlank()) main.post { onResult(text) }
+                          }
+                      }
+                  }
+              }
+
+              DisposableEffect(Unit) { onDispose { waking = false } }
+
+              Box(
+                  modifier = modifier.combinedClickable(
+                      onClick = {
+                          if (waking) { waking = false; toast("已停止常驻聆听"); return@combinedClickable }
+                          if (!hasPerm()) { toast("请先给 Zafiro 麦克风权限"); return@combinedClickable }
+                          once()
+                      },
+                      onLongClick = {
+                          if (!hasPerm()) { toast("请先给 Zafiro 麦克风权限"); return@combinedClickable }
+                          if (waking) { waking = false; toast("已关闭常驻聆听") } else wakeLoop()
+                      },
+                  ),
+                  contentAlignment = Alignment.Center,
+              ) {
+                  Icon(
+                      imageVector = if (busy || waking) Icons.Filled.Stop else Icons.Filled.Mic,
+                      contentDescription = "语音输入（长按=常驻唤醒）",
+                      tint = when {
+                          waking -> MaterialTheme.colorScheme.primary
+                          busy -> MaterialTheme.colorScheme.error
+                          else -> Color.Unspecified
+                      },
+                  )
+              }
+          }
+          KOTLIN
+
+      - name: Patch manifest + composer + gradle
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          comp = pathlib.Path("app/src/main/java/com/niki914/zafiro/app/ui/home/composer/ZafiroChatComposer.kt")
+          s = comp.read_text(encoding="utf-8")
+          assert "fun ZafiroChatComposer(" in s
+          if "ComposerVoiceButton" not in s:
+              s = s.replace(
+                  "import com.niki914.zafiro.app.ui.home.composer.attach.ComposerAttachButton",
+                  "import com.niki914.zafiro.app.ui.home.composer.attach.ComposerAttachButton\n"
+                  "import com.niki914.zafiro.app.ui.home.composer.voice.ComposerVoiceButton", 1)
+              def repl(m):
+                  ind = m.group(1)
+                  ins = ("\n{0}ComposerVoiceButton(onResult = {{ v -> onValueChange("
+                         "if (value.isBlank()) v else value + v) }})").format(ind)
+                  return ins + "\n{0}ComposerSendButton(".format(ind)
+              s, n = re.subn(r"\n([ \t]*)ComposerSendButton\(", repl, s)
+              assert n >= 1
+              comp.write_text(s, encoding="utf-8")
+              print("composer patched, insertions =", n)
+
+          man = pathlib.Path("app/src/main/AndroidManifest.xml")
+          m = man.read_text(encoding="utf-8")
+          if "RECORD_AUDIO" not in m:
+              m = m.replace('<uses-permission android:name="android.permission.INTERNET" />',
+                            '<uses-permission android:name="android.permission.INTERNET" />\n'
+                            '    <uses-permission android:name="android.permission.RECORD_AUDIO" />', 1)
+          if "RecognitionService" not in m:
+              if "<queries>" in m:
+                  m = m.replace("<queries>", '<queries>\n        <intent>\n'
+                                '            <action android:name="android.speech.RecognitionService" />\n'
+                                '        </intent>', 1)
+              else:
+                  m = m.replace("<application", '    <queries>\n        <intent>\n'
+                                '            <action android:name="android.speech.RecognitionService" />\n'
+                                '        </intent>\n    </queries>\n\n    <application', 1)
+          if "largeHeap" not in m:
+              m = m.replace("<application", '<application\n        android:largeHeap="true"', 1)
+          man.write_text(m, encoding="utf-8")
+          print("manifest patched")
+
+          g = pathlib.Path("app/build.gradle.kts")
+          gs = g.read_text(encoding="utf-8")
+          if "vosk-android" not in gs:
+              gs = gs.replace('implementation("com.squareup.okhttp3:okhttp:4.12.0")',
+                              'implementation("com.squareup.okhttp3:okhttp:4.12.0")\n'
+                              '    implementation("com.alphacephei:vosk-android:0.3.75")', 1)
+          gs = gs.replace("versionCode = 22", "versionCode = 27", 1)
+          gs = gs.replace('versionName = "2.2.0"', 'versionName = "2.2.0-voice6"', 1)
+          g.write_text(gs, encoding="utf-8")
+          print("gradle patched: vosk + version bump")
+          PY
+
+      - name: Patch wake word service (foreground mic + bridge)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          def die(msg):
+              print("PATCH-FAIL >>>", msg)
+              sys.exit(1)
+
+          mp = pathlib.Path("app/src/main/AndroidManifest.xml")
+          m = mp.read_text(encoding="utf-8")
+          if "FOREGROUND_SERVICE_MICROPHONE" not in m:
+              anchor = '<uses-permission android:name="android.permission.INTERNET" />'
+              if anchor not in m:
+                  die("manifest INTERNET anchor")
+              m = m.replace(anchor, anchor + "\n" +
+                  '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n'
+                  '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />', 1)
+          if "WakeWordService" not in m:
+              if "</application>" not in m:
+                  die("manifest application end anchor")
+              m = m.replace("</application>",
+                  '    <service\n'
+                  '        android:name="com.niki914.zafiro.app.voice.WakeWordService"\n'
+                  '        android:exported="false"\n'
+                  '        android:foregroundServiceType="microphone" />\n\n'
+                  '</application>', 1)
+          mp.write_text(m, encoding="utf-8")
+          if "WakeWordService" not in m or "FOREGROUND_SERVICE_MICROPHONE" not in m:
+              die("manifest verify")
+          print("manifest patched")
+
+          ap = pathlib.Path("app/src/main/java/com/niki914/zafiro/app/MainActivity.kt")
+          a = ap.read_text(encoding="utf-8")
+          if "WakeWordService" not in a:
+              helper = (
+                  "    private fun ensureWakeWordService() {\n"
+                  "        runCatching {\n"
+                  "            val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==\n"
+                  "                android.content.pm.PackageManager.PERMISSION_GRANTED\n"
+                  "            if (micGranted) {\n"
+                  "                startForegroundService(\n"
+                  "                    Intent(this, com.niki914.zafiro.app.voice.WakeWordService::class.java)\n"
+                  "                )\n"
+                  "            } else {\n"
+                  "                permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)\n"
+                  "            }\n"
+                  "        }\n"
+                  "    }\n\n"
+              )
+              touch_anchor = "    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {"
+              if touch_anchor not in a:
+                  die("MainActivity dispatchTouchEvent anchor")
+              a = a.replace(touch_anchor, helper + touch_anchor, 1)
+              resume_anchor = "    override fun onResume() {\n        super.onResume()\n    }"
+              if resume_anchor not in a:
+                  die("MainActivity onResume anchor")
+              a = a.replace(
+                  resume_anchor,
+                  "    override fun onResume() {\n        super.onResume()\n        ensureWakeWordService()\n    }",
+                  1,
+              )
+          ap.write_text(a, encoding="utf-8")
+          if "ensureWakeWordService()" not in a:
+              die("MainActivity verify")
+          print("MainActivity patched")
+
+          hp = pathlib.Path("app/src/main/java/com/niki914/zafiro/app/ui/home/HomePageContent.kt")
+          h = hp.read_text(encoding="utf-8")
+          if "VoiceWakeBridge" not in h:
+              anchor = "    val uiState by viewModel.uiStateFlow.collectAsState()\n"
+              if anchor not in h:
+                  die("HomePageContent anchor")
+              inject = anchor + (
+                  "\n    val voicePending by com.niki914.zafiro.app.voice.VoiceWakeBridge.pending.collectAsState()\n"
+                  "    LaunchedEffect(voicePending) {\n"
+                  "        val voiceText = voicePending ?: return@LaunchedEffect\n"
+                  "        com.niki914.zafiro.app.voice.VoiceWakeBridge.consume()\n"
+                  "        viewModel.sendIntent(HomeChatIntent.InputChanged(voiceText))\n"
+                  "        viewModel.sendIntent(HomeChatIntent.Send)\n"
+                  "    }\n"
+              )
+              h = h.replace(anchor, inject, 1)
+          hp.write_text(h, encoding="utf-8")
+          if "VoiceWakeBridge" not in h:
+              die("HomePageContent verify")
+          print("HomePageContent patched")
+          print("ALL PATCHES OK")
+          PY
+
+      - name: Write scheduled wake source
+        run: |
+          cat > app/src/main/java/com/niki914/zafiro/app/voice/ScheduledWake.kt <<'KOTLIN'
+          package com.niki914.zafiro.app.voice
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import com.niki914.zafiro.app.MainActivity
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.Calendar
+
+          /**
+           * 定时自唤醒（voice6）：读 files/settings/scheduled_tasks.json，
+           * 用 AlarmManager 到点广播 → 把 prompt 灌进 VoiceWakeBridge（与语音唤醒同一条投递路径）
+           * 并拉起 MainActivity。
+           * 文件格式（两种都支持）：
+           *   {"tasks":[{"at":"08:20","prompt":"检查蒸馏进度","enabled":true}]}
+           *   [{"at":"08:20","prompt":"检查蒸馏进度","enabled":true}]
+           */
+          object ScheduledWake {
+              private const val ACTION = "com.niki914.zafiro.app.voice.SCHEDULED_WAKE"
+              private const val REQ = 20261218
+
+              private data class Task(val at: String, val prompt: String)
+
+              private fun taskFile(ctx: Context): File =
+                  File(File(ctx.filesDir, "settings"), "scheduled_tasks.json")
+
+              private fun normAt(at: String): String {
+                  val p = at.trim().split(":")
+                  if (p.size != 2) return ""
+                  val h = p[0].toIntOrNull() ?: return ""
+                  val m = p[1].toIntOrNull() ?: return ""
+                  if (h !in 0..23 || m !in 0..59) return ""
+                  return "%02d:%02d".format(h, m)
+              }
+
+              private fun loadTasks(ctx: Context): List<Task> {
+                  return try {
+                      val f = taskFile(ctx)
+                      if (!f.exists()) return emptyList()
+                      val raw = f.readText(Charsets.UTF_8)
+                      val arr: JSONArray = if (raw.trimStart().startsWith("[")) JSONArray(raw) else JSONObject(raw).optJSONArray("tasks") ?: JSONArray()
+                      val out = ArrayList<Task>()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.optJSONObject(i) ?: continue
+                          if (!o.optBoolean("enabled", true)) continue
+                          val at = normAt(o.optString("at").ifBlank { o.optString("time") })
+                          val prompt = o.optString("prompt")
+                          if (at.isNotEmpty() && prompt.isNotBlank()) out.add(Task(at, prompt))
+                      }
+                      out
+                  } catch (t: Throwable) {
+                      emptyList()
+                  }
+              }
+
+              fun scheduleNext(ctx: Context) {
+                  try {
+                      val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      val base = Intent(ctx, ScheduledWakeReceiver::class.java).setAction(ACTION)
+                      val cancelPi = PendingIntent.getBroadcast(
+                          ctx, REQ, base,
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                      )
+                      am.cancel(cancelPi)
+                      val tasks = loadTasks(ctx)
+                      if (tasks.isEmpty()) return
+                      var bestAt = ""
+                      var bestTime = Long.MAX_VALUE
+                      val now = System.currentTimeMillis()
+                      for (t in tasks) {
+                          val p = t.at.split(":")
+                          val c = Calendar.getInstance()
+                          c.set(Calendar.HOUR_OF_DAY, p[0].toInt())
+                          c.set(Calendar.MINUTE, p[1].toInt())
+                          c.set(Calendar.SECOND, 0)
+                          c.set(Calendar.MILLISECOND, 0)
+                          if (c.timeInMillis <= now) c.add(Calendar.DAY_OF_YEAR, 1)
+                          if (c.timeInMillis < bestTime) { bestTime = c.timeInMillis; bestAt = t.at }
+                      }
+                      if (bestTime == Long.MAX_VALUE) return
+                      val fire = Intent(ctx, ScheduledWakeReceiver::class.java)
+                          .setAction(ACTION)
+                          .putExtra("at", bestAt)
+                      val pi = PendingIntent.getBroadcast(
+                          ctx, REQ, fire,
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                      )
+                      val exactOk = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+                      if (exactOk) {
+                          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, bestTime, pi)
+                      } else {
+                          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, bestTime, pi)
+                      }
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              fun onAlarm(ctx: Context, at: String) {
+                  try {
+                      val tasks = loadTasks(ctx)
+                      val target = normAt(at)
+                      for (t in tasks) {
+                          if (target.isEmpty() || t.at == target) {
+                              val text = "【定时任务】" + t.prompt
+                              VoiceWakeBridge.offer(text)
+                              runCatching {
+                                  val i = Intent(ctx, MainActivity::class.java).apply {
+                                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                  }
+                                  ctx.startActivity(i)
+                              }
+                          }
+                      }
+                      scheduleNext(ctx)
+                  } catch (t: Throwable) {
+                  }
+              }
+          }
+
+          class ScheduledWakeReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == "com.niki914.zafiro.app.voice.SCHEDULED_WAKE") {
+                      ScheduledWake.onAlarm(context.applicationContext, intent.getStringExtra("at") ?: "")
+                  }
+              }
+          }
+
+          class ScheduledWakeBootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  ScheduledWake.scheduleNext(context.applicationContext)
+              }
+          }
+          KOTLIN
+
+      - name: Patch scheduled wake (manifest + MainActivity)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          def die(msg):
+              print("PATCH-FAIL >>>", msg)
+              sys.exit(1)
+
+          mp = pathlib.Path("app/src/main/AndroidManifest.xml")
+          m = mp.read_text(encoding="utf-8")
+          anchor = '<uses-permission android:name="android.permission.INTERNET" />'
+          if anchor not in m:
+              die("manifest INTERNET anchor")
+          if "SCHEDULE_EXACT_ALARM" not in m:
+              m = m.replace(anchor, anchor + "\n"
+                  '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />\n'
+                  '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />', 1)
+          if "ScheduledWakeReceiver" not in m:
+              if "</application>" not in m:
+                  die("manifest application end anchor")
+              m = m.replace("</application>",
+                  '    <receiver\n'
+                  '        android:name="com.niki914.zafiro.app.voice.ScheduledWakeReceiver"\n'
+                  '        android:exported="false" />\n'
+                  '    <receiver\n'
+                  '        android:name="com.niki914.zafiro.app.voice.ScheduledWakeBootReceiver"\n'
+                  '        android:exported="true">\n'
+                  '        <intent-filter>\n'
+                  '            <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+                  '        </intent-filter>\n'
+                  '    </receiver>\n'
+                  '</application>', 1)
+          mp.write_text(m, encoding="utf-8")
+          if "SCHEDULE_EXACT_ALARM" not in m or "ScheduledWakeReceiver" not in m:
+              die("manifest verify")
+          print("manifest patched (scheduled wake)")
+
+          ap = pathlib.Path("app/src/main/java/com/niki914/zafiro/app/MainActivity.kt")
+          a = ap.read_text(encoding="utf-8")
+          if "ScheduledWake" not in a:
+              a2 = "        ensureWakeWordService()\n"
+              if a2 not in a:
+                  die("MainActivity onResume anchor")
+              a = a.replace(a2, a2 + "        runCatching { com.niki914.zafiro.app.voice.ScheduledWake.scheduleNext(this) }\n", 1)
+              ap.write_text(a, encoding="utf-8")
+          if "ScheduledWake" not in a:
+              die("MainActivity verify")
+          print("MainActivity patched (scheduled wake)")
+          PY
+
+      - name: Cache signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android_packing
+          key: zafiro-voice-keystore-v1
+
+      - name: Generate signing key
+        run: |
+          mkdir -p ~/.android_packing
+          if [ ! -f ~/.android_packing/zafiro.jks ]; then
+            keytool -genkeypair -v -keystore ~/.android_packing/zafiro.jks -alias zafiro \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass zafiro123 -keypass zafiro123 \
+              -dname "CN=zafiro-voice, O=Zafiro, C=CN"
+          else
+            echo "reusing cached keystore"
+          fi
+          printf 'RELEASE_STORE_PASSWORD=zafiro123\nRELEASE_KEY_ALIAS=zafiro\nRELEASE_KEY_PASSWORD=zafiro123\n' > ~/.android_packing/signing.properties
+
+      - name: Build signed release APK
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK
+        run: |
+          python3 - <<'PY'
+          import glob, os, sys, zipfile
+          apks = sorted(glob.glob("app/build/outputs/apk/release/*.apk"))
+          if not apks:
+              sys.exit("no apk produced")
+          p = apks[0]
+          size = os.path.getsize(p)
+          m = zipfile.ZipFile(p).read("AndroidManifest.xml")
+          hit = m.count("WakeWordService".encode("utf-16-le")) > 0
+          print("apk", p, "size", size, "wake_service_in_manifest", hit)
+          if size < 60 * 1024 * 1024:
+              sys.exit("apk too small: model missing?")
+          if not hit:
+              sys.exit("WakeWordService missing from built manifest")
+          PY
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: zafiro-voice-v6-apk
+          path: app/build/outputs/apk/release/*.apk
