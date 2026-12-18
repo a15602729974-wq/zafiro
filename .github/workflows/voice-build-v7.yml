@@ -629,220 +629,150 @@ jobs:
           print("MainActivity patched (scheduled wake)")
           PY
 
-      - name: Write reply speaker source (voice7)
+      - name: Write voice out source
         run: |
-          cat > app/src/main/java/com/niki914/zafiro/app/voice/ReplySpeaker.kt <<'KOTLIN'
+          cat > app/src/main/java/com/niki914/zafiro/app/voice/VoiceOut.kt <<'KOTLIN'
           package com.niki914.zafiro.app.voice
 
           import android.content.Context
           import android.media.MediaPlayer
+          import android.os.Handler
+          import android.os.Looper
           import org.json.JSONObject
-          import java.io.ByteArrayOutputStream
           import java.io.File
-          import java.io.FileOutputStream
           import java.net.HttpURLConnection
           import java.net.URL
           import java.net.URLEncoder
-          import java.util.concurrent.Executors
-          import kotlin.math.roundToInt
 
-          /**
-           * voice7：让 Zafiro 用嗓子把最新一条回答念出来（可换音色 / 语速）。
-           * 配置：files/settings/voice_reply.json
-           * {"enabled":true,"engine":"baidu","voice":"b","per":4,"rate":1.05,"max_chars":300}
-           * engine: baidu | pc | openai
-           */
-          object ReplySpeaker {
-              private val exec = Executors.newSingleThreadExecutor { r ->
-                  Thread(r, "zafiro-reply-speaker").apply { isDaemon = true }
-              }
+          /** voice7: 回复自动朗读（百度在线 TTS）；配置 files/settings/tts.json {enabled, engine, voice, speed, max_chars} */
+          object VoiceOut {
+              private val main = Handler(Looper.getMainLooper())
               @Volatile private var player: MediaPlayer? = null
-              @Volatile private var lastKey: String = ""
+              @Volatile private var gen = 0
 
-              private fun config(ctx: Context): JSONObject? {
-                  return try {
-                      val f = File(File(ctx.filesDir, "settings"), "voice_reply.json")
-                      if (!f.exists()) null else JSONObject(f.readText(Charsets.UTF_8))
-                  } catch (t: Throwable) { null }
-              }
+              private data class Cfg(val enabled: Boolean, val engine: String, val voice: String, val speed: Float, val maxChars: Int)
+
+              private fun loadCfg(ctx: Context): Cfg = try {
+                  val f = File(File(ctx.filesDir, "settings"), "tts.json")
+                  if (!f.exists()) Cfg(false, "baidu", "b", 1.0f, 280)
+                  else {
+                      val o = JSONObject(f.readText(Charsets.UTF_8))
+                      Cfg(o.optBoolean("enabled", false), o.optString("engine", "baidu"), o.optString("voice", "b"),
+                          o.optDouble("speed", 1.0).toFloat(), o.optInt("max_chars", 280))
+                  }
+              } catch (t: Throwable) { Cfg(false, "baidu", "b", 1.0f, 280) }
 
               fun speakIfEnabled(ctx: Context, text: String) {
-                  val cfg = config(ctx) ?: return
-                  if (!cfg.optBoolean("enabled", false)) return
-                  val clean = cleanText(text)
-                  if (clean.isBlank()) return
-                  val key = clean.hashCode().toString()
-                  if (key == lastKey) return
-                  lastKey = key
-                  val appCtx = ctx.applicationContext
-                  exec.execute {
-                      try { speakBlocking(appCtx, cfg, clean) } catch (t: Throwable) { }
-                  }
+                  try {
+                      val cfg = loadCfg(ctx)
+                      if (!cfg.enabled || cfg.engine != "baidu") return
+                      val clean = clean(text)
+                      if (clean.isBlank()) return
+                      speak(ctx.applicationContext, clean.take(cfg.maxChars), cfg)
+                  } catch (t: Throwable) {}
               }
 
-              private fun cleanText(text: String): String {
-                  var t = text
-                  t = t.replace(Regex("(?s)```.*?```"), " ")
-                  t = t.replace(Regex("`[^`]*`"), " ")
-                  t = t.replace(Regex("https?://\\S+"), " ")
-                  t = t.replace(Regex("[*#_>|~]"), " ")
-                  t = t.replace(Regex("\\s+"), " ").trim()
-                  return t
+              fun stop() {
+                  gen++
+                  try { player?.stop() } catch (_: Throwable) {}
+                  try { player?.release() } catch (_: Throwable) {}
+                  player = null
               }
 
-              private fun chunked(t: String, n: Int): List<String> {
+              private fun clean(t: String): String {
+                  var s = t
+                  s = Regex("```[\\s\\S]*?```").replace(s, " ")
+                  s = Regex("`[^`]*`").replace(s, " ")
+                  s = Regex("https?://\\S+").replace(s, " ")
+                  s = Regex("[*#_>|~]").replace(s, " ")
+                  return s.replace(Regex("\\s+"), " ").trim()
+              }
+
+              private fun chunks(t: String, n: Int): List<String> {
                   val out = ArrayList<String>()
-                  val parts = t.split(Regex("(?<=[。！？!?；;\\n])"))
-                  val cur = StringBuilder()
-                  for (p in parts) {
+                  var cur = StringBuilder()
+                  for (p in t.split(Regex("(?<=[。！？!?；;\\n])"))) {
                       if (p.isBlank()) continue
-                      if (cur.length + p.length > n && cur.isNotEmpty()) {
-                          out.add(cur.toString()); cur.setLength(0)
-                      }
+                      if (cur.length + p.length > n && cur.isNotEmpty()) { out.add(cur.toString()); cur = StringBuilder() }
                       cur.append(p)
                   }
                   if (cur.isNotEmpty()) out.add(cur.toString())
-                  if (out.isEmpty()) out.add(t)
-                  return out
+                  return if (out.isEmpty()) listOf(t) else out
               }
 
-              private fun readAll(conn: HttpURLConnection): ByteArray {
-                  conn.inputStream.use { input ->
-                      val bos = ByteArrayOutputStream()
-                      val buf = ByteArray(8192)
-                      while (true) {
-                          val n = input.read(buf)
-                          if (n <= 0) break
-                          bos.write(buf, 0, n)
-                      }
-                      return bos.toByteArray()
-                  }
-              }
-
-              private fun httpGet(url: String): ByteArray? {
-                  var conn: HttpURLConnection? = null
-                  return try {
-                      conn = URL(url).openConnection() as HttpURLConnection
-                      conn.connectTimeout = 15000
-                      conn.readTimeout = 60000
-                      conn.requestMethod = "GET"
-                      if (conn.responseCode != 200) null else readAll(conn)
-                  } catch (t: Throwable) { null } finally { try { conn?.disconnect() } catch (t: Throwable) { } }
-              }
-
-              private fun httpPostJson(url: String, body: String, key: String = ""): ByteArray? {
-                  var conn: HttpURLConnection? = null
-                  return try {
-                      conn = URL(url).openConnection() as HttpURLConnection
-                      conn.connectTimeout = 15000
-                      conn.readTimeout = 120000
-                      conn.requestMethod = "POST"
-                      conn.doOutput = true
-                      conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                      if (key.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer " + key)
-                      conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                      if (conn.responseCode != 200) null else readAll(conn)
-                  } catch (t: Throwable) { null } finally { try { conn?.disconnect() } catch (t: Throwable) { } }
-              }
-
-              private fun speakBlocking(ctx: Context, cfg: JSONObject, text: String) {
-                  val engine = cfg.optString("engine", "baidu")
-                  val rate = cfg.optDouble("rate", 1.0).let { if (it.isNaN() || it <= 0.0) 1.0 else it }
-                  val maxChars = cfg.optInt("max_chars", 300)
-                  val body = if (text.length > maxChars) text.take(maxChars) else text
-                  val dir = File(ctx.cacheDir, "reply_tts").apply { mkdirs() }
-                  var seg = 0
-                  for (piece in chunked(body, 110)) {
-                      var bytes: ByteArray? = null
-                      var ext = "mp3"
+              private fun speak(ctx: Context, text: String, cfg: Cfg) {
+                  val myGen = ++gen
+                  Thread {
                       try {
-                          when (engine) {
-                              "pc" -> {
-                                  ext = "wav"
-                                  val json = JSONObject()
-                                  json.put("text", piece)
-                                  json.put("speed", rate)
-                                  bytes = httpPostJson(cfg.optString("pc_url", "http://192.168.4.104:7818/tts"), json.toString())
-                              }
-                              "openai" -> {
-                                  ext = "mp3"
-                                  val json = JSONObject()
-                                  json.put("model", cfg.optString("openai_model", "tts-1"))
-                                  json.put("input", piece)
-                                  json.put("voice", cfg.optString("openai_voice", "nova"))
-                                  json.put("speed", rate.coerceIn(0.25, 4.0))
-                                  bytes = httpPostJson(cfg.optString("openai_url", ""), json.toString(), cfg.optString("openai_key", ""))
-                              }
-                              else -> {
-                                  ext = "mp3"
-                                  val per = cfg.optInt("per", if (cfg.optString("voice", "b") == "a") 0 else 4)
-                                  val spd = (5 * rate).roundToInt().coerceIn(1, 9)
-                                  val u = "https://fanyi.baidu.com/gettts?lan=zh&text=" + URLEncoder.encode(piece, "UTF-8") + "&spd=" + spd + "&source=web&per=" + per
-                                  bytes = httpGet(u)
-                              }
+                          val dir = File(ctx.cacheDir, "tts"); dir.mkdirs()
+                          val files = ArrayList<String>()
+                          val per = if (cfg.voice == "a") 0 else 4
+                          val spd = Math.max(1, Math.min(9, Math.round(5f * cfg.speed)))
+                          for ((i, seg) in chunks(text, 130).withIndex()) {
+                              if (myGen != gen) return@Thread
+                              val u = "https://fanyi.baidu.com/gettts?lan=zh&text=" + URLEncoder.encode(seg, "UTF-8") + "&spd=" + spd + "&source=web&per=" + per
+                              val conn = URL(u).openConnection() as HttpURLConnection
+                              conn.connectTimeout = 15000
+                              conn.readTimeout = 20000
+                              val bytes = conn.inputStream.use { it.readBytes() }
+                              conn.disconnect()
+                              if (bytes.isEmpty()) continue
+                              val f = File(dir, "seg_" + i + ".mp3")
+                              f.writeBytes(bytes)
+                              files.add(f.absolutePath)
                           }
-                      } catch (t: Throwable) { bytes = null }
-                      if (bytes == null || bytes.isEmpty()) continue
-                      val f = File(dir, "say_" + seg + "." + ext)
-                      try { FileOutputStream(f).use { it.write(bytes) } } catch (t: Throwable) { continue }
-                      playAndWait(f)
-                      seg++
-                  }
+                          main.post { playNext(files, 0, myGen) }
+                      } catch (t: Throwable) {}
+                  }.start()
               }
 
-              private fun playAndWait(f: File) {
-                  var mp: MediaPlayer? = null
+              private fun playNext(files: List<String>, idx: Int, myGen: Int) {
+                  if (idx >= files.size || myGen != gen) return
+                  try { player?.release() } catch (_: Throwable) {}
                   try {
-                      try { player?.let { it.stop(); it.release() } } catch (t: Throwable) { }
-                      mp = MediaPlayer()
-                      mp.setDataSource(f.absolutePath)
+                      val mp = MediaPlayer()
+                      player = mp
+                      mp.setDataSource(files[idx])
+                      mp.setOnCompletionListener {
+                          try { mp.release() } catch (_: Throwable) {}
+                          playNext(files, idx + 1, myGen)
+                      }
                       mp.prepare()
                       mp.start()
-                      player = mp
-                      val dur = mp.duration
-                      Thread.sleep(dur.toLong().coerceAtLeast(300L) + 200L)
-                  } catch (t: Throwable) {
-                  } finally {
-                      try { mp?.release() } catch (t: Throwable) { }
-                      if (player === mp) player = null
-                  }
+                  } catch (t: Throwable) {}
               }
           }
           KOTLIN
-
-      - name: Patch home auto speak (voice7)
+      - name: Patch voice out (HomePageContent)
         run: |
           python3 - <<'PY'
           import pathlib, sys
-
-          def die(msg):
-              print("PATCH-FAIL >>>", msg)
-              sys.exit(1)
-
           hp = pathlib.Path("app/src/main/java/com/niki914/zafiro/app/ui/home/HomePageContent.kt")
           h = hp.read_text(encoding="utf-8")
-          if "ReplySpeaker" not in h:
-              anchor = "    val latestUiState by rememberUpdatedState(uiState)\n"
+          if "VoiceOut" not in h:
+              anchor = "    val uiState by viewModel.uiStateFlow.collectAsState()\n"
               if anchor not in h:
-                  die("latestUiState anchor")
+                  sys.exit("voiceout anchor missing")
               inject = anchor + (
-                  "\n    val replySpeakCtx = androidx.compose.ui.platform.LocalContext.current\n"
-                  "    var replyWasGenerating by remember { mutableStateOf(false) }\n"
+                  "\n    val voiceOutCtx = androidx.compose.ui.platform.LocalContext.current\n"
+                  "    var voiceOutWasGenerating by remember { mutableStateOf(false) }\n"
+                  "    var voiceOutSpoken by remember { mutableStateOf(\"\") }\n"
                   "    LaunchedEffect(uiState.isGenerating) {\n"
-                  "        if (uiState.isGenerating) { replyWasGenerating = true; return@LaunchedEffect }\n"
-                  "        if (!replyWasGenerating) return@LaunchedEffect\n"
-                  "        replyWasGenerating = false\n"
-                  "        val turn = uiState.turns.lastOrNull() ?: return@LaunchedEffect\n"
-                  "        val texts = turn.blocks.filterIsInstance<com.niki914.zafiro.app.ui.model.home.HomeChatBlock.Text>()\n"
-                  "        val t = texts.lastOrNull()?.text ?: return@LaunchedEffect\n"
-                  "        if (t.isNotBlank()) com.niki914.zafiro.app.voice.ReplySpeaker.speakIfEnabled(replySpeakCtx, t)\n"
+                  "        if (voiceOutWasGenerating && !uiState.isGenerating) {\n"
+                  "            val voiceOutText = uiState.turns.lastOrNull()?.blocks?.filterIsInstance<com.niki914.zafiro.app.ui.model.home.HomeChatBlock.Text>()?.joinToString(\"\") { it.text }.orEmpty()\n"
+                  "            if (voiceOutText.isNotBlank() && voiceOutText != voiceOutSpoken) {\n"
+                  "                voiceOutSpoken = voiceOutText\n"
+                  "                com.niki914.zafiro.app.voice.VoiceOut.speakIfEnabled(voiceOutCtx, voiceOutText)\n"
+                  "            }\n"
+                  "        }\n"
+                  "        voiceOutWasGenerating = uiState.isGenerating\n"
                   "    }\n"
               )
               h = h.replace(anchor, inject, 1)
               hp.write_text(h, encoding="utf-8")
-          if "ReplySpeaker" not in h:
-              die("HomePageContent verify (voice7)")
-          print("HomePageContent patched (voice7 auto speak)")
+          if "VoiceOut" not in h:
+              sys.exit("voiceout patch verify failed")
+          print("HomePageContent patched (voice out)")
           PY
 
       - name: Cache signing key
